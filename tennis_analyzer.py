@@ -1,36 +1,36 @@
 #!/usr/bin/env python3
 """
-Tennis Ball Speed & Height Analyzer (网球球速与高度分析脚本)
-============================================================
+Tennis Ball Speed & Height Analyzer — Single Smartphone Baseline-View Edition
+(单手机·场外底线视角 网球球速与高度分析脚本)
+===========================================================================
 
-Supports two camera setups:
-  1. `court` mode (default): Fixed camera behind the baseline / elevated view.
-     - Calibrates 3D camera pose via standard ITF court landmarks (OpenCV solvePnP)
-       with automatic focal-length estimation.
-     - Reconstructs full 3D ball trajectory from 2D pixel clicks using
-       physics-constrained least squares (gravity + optional aerodynamic drag).
-     - Outputs launch speed, average speed, impact height, net clearance,
-       apex height, landing coordinates, and IN/OUT call.
-
-  2. `side` mode: Fixed camera perpendicular to the ball flight path (side view).
-     - Calibrates pixel-to-meter scale from a known reference length
-       (e.g., net center height 0.914m or net post 1.07m).
-     - Outputs speed (km/h), height (m) per frame, and apex height.
+Designed specifically for a single smartphone on a tripod/fence behind the
+near baseline looking into the court:
+  - Calibrates 3D camera pose via standard ITF court landmarks (OpenCV solvePnP)
+    with automatic smartphone focal-length search and baseline-side validation.
+  - Supports portrait/landscape phone videos and optional --fps override
+    (useful for 60/120/240fps smartphone slo-mo clips).
+  - Reconstructs full 3D ball trajectory from 2D pixel clicks using
+    physics-constrained IRLS least squares (gravity + linear aerodynamic drag
+    + optional bounce ground-contact constraint).
+  - Outputs shot direction (Near->Far / Far->Near), launch speed, average speed,
+    launch angle, impact height, net clearance, apex height, landing coordinates,
+    and Singles/Doubles IN/OUT call.
 
 Dependencies:
   pip install opencv-python numpy
 
 Usage:
-  # 3D Court mode (recommended for baseline/high-angle tripod video)
-  python3 tennis_analyzer.py --video match.mp4 --mode court
+  # Analyze a smartphone video recorded from behind the baseline
+  python3 tennis_analyzer.py --video match.mp4
 
-  # Reuse saved calibration on the same camera setup
-  python3 tennis_analyzer.py --video match.mp4 --mode court --calib calibration.json
+  # Reuse saved calibration on the same phone/tripod setup
+  python3 tennis_analyzer.py --video match.mp4 --calib calibration.json
 
-  # 2D Side-view mode (e.g., reference = net post 1.07m)
-  python3 tennis_analyzer.py --video side.mp4 --mode side --ref-meters 1.07
+  # Override FPS (e.g., 120fps slo-mo exported at 30fps)
+  python3 tennis_analyzer.py --video slomo.mp4 --fps 120
 
-  # Run built-in math & PnP verification without a video
+  # Run built-in synthetic verification without a video
   python3 tennis_analyzer.py --self-test
 """
 
@@ -52,10 +52,10 @@ except ImportError:
 
 # ---------------------------------------------------------------------------
 # Standard ITF Tennis Court 3D Landmarks (meters)
-# Coordinate system:
+# Coordinate system (looking from near baseline toward far baseline):
 #   Origin (0, 0, 0) = Center of net on the ground
-#   +X = Right (when looking from near baseline toward far baseline)
-#   +Y = Toward near baseline (near baseline is at Y = +11.885m, far is -11.885m)
+#   +X = Right
+#   +Y = Toward near baseline (camera is on +Y side, near baseline Y = +11.885m)
 #   +Z = Vertically upward
 # ---------------------------------------------------------------------------
 COURT_HALF_LEN = 11.885       # Baseline to net
@@ -63,25 +63,27 @@ SERVICE_LINE_Y = 6.40         # Service line to net
 SINGLES_HALF_W = 4.115        # Singles sideline X
 DOUBLES_HALF_W = 5.485        # Doubles sideline X
 NET_CENTER_H = 0.914          # Net height at center strap
-NET_POST_H = 1.07             # Net height at net post (doubles sideline + 0.914m)
-NET_DOUBLES_H = 1.07          # Approximate net height near doubles sideline
+NET_DOUBLES_H = 1.07          # Net height at doubles sideline / net post
 BALL_RADIUS = 0.033           # Standard tennis ball radius (~3.3 cm)
 GRAVITY = 9.81                # m/s^2
 
+# Ordered for baseline-view visibility:
+# Mid-court & net landmarks first (rarely cropped out on a phone behind baseline),
+# followed by far-court corners and near-baseline corners (easy to skip with [s] if out of frame).
 COURT_LANDMARKS: List[Tuple[str, str, Tuple[float, float, float]]] = [
-    ("near_left_singles_base",   "Near-Left Singles Baseline Corner (近端左侧单打底线角)",   (-SINGLES_HALF_W,  COURT_HALF_LEN, 0.0)),
-    ("near_right_singles_base",  "Near-Right Singles Baseline Corner (近端右侧单打底线角)",  ( SINGLES_HALF_W,  COURT_HALF_LEN, 0.0)),
     ("near_left_service",        "Near-Left Service & Singles Sideline (近端左侧发球线角)",  (-SINGLES_HALF_W,  SERVICE_LINE_Y, 0.0)),
-    ("near_right_service",       "Near-Right Service & Singles Sideline (近端右侧发球线角)", ( SINGLES_HALF_W,  SERVICE_LINE_Y, 0.0)),
     ("near_center_service",      "Near Center Service T-Point (近端发球区中线T点)",          ( 0.0,             SERVICE_LINE_Y, 0.0)),
+    ("near_right_service",       "Near-Right Service & Singles Sideline (近端右侧发球线角)", ( SINGLES_HALF_W,  SERVICE_LINE_Y, 0.0)),
+    ("net_left_doubles_top",     "Net Top at Left Doubles Sideline (左侧双打线处球网顶端)",  (-DOUBLES_HALF_W,  0.0,            NET_DOUBLES_H)),
+    ("net_center_top",           "Net Center Top Strap (球网中心顶端, Z=0.914m)",            ( 0.0,             0.0,            NET_CENTER_H)),
+    ("net_right_doubles_top",    "Net Top at Right Doubles Sideline (右侧双打线处球网顶端)", ( DOUBLES_HALF_W,  0.0,            NET_DOUBLES_H)),
     ("far_left_service",         "Far-Left Service & Singles Sideline (远端左侧发球线角)",   (-SINGLES_HALF_W, -SERVICE_LINE_Y, 0.0)),
-    ("far_right_service",        "Far-Right Service & Singles Sideline (远端右侧发球线角)",  ( SINGLES_HALF_W, -SERVICE_LINE_Y, 0.0)),
     ("far_center_service",       "Far Center Service T-Point (远端发球区中线T点)",           ( 0.0,            -SERVICE_LINE_Y, 0.0)),
+    ("far_right_service",        "Far-Right Service & Singles Sideline (远端右侧发球线角)",  ( SINGLES_HALF_W, -SERVICE_LINE_Y, 0.0)),
     ("far_left_singles_base",    "Far-Left Singles Baseline Corner (远端左侧单打底线角)",    (-SINGLES_HALF_W, -COURT_HALF_LEN, 0.0)),
     ("far_right_singles_base",   "Far-Right Singles Baseline Corner (远端右侧单打底线角)",   ( SINGLES_HALF_W, -COURT_HALF_LEN, 0.0)),
-    ("net_center_top",           "Net Center Top Strap (球网中心顶端, Z=0.914m)",            ( 0.0,             0.0,            NET_CENTER_H)),
-    ("net_left_doubles_top",     "Net Top at Left Doubles Sideline (左侧双打线处球网顶端)",  (-DOUBLES_HALF_W,  0.0,            NET_DOUBLES_H)),
-    ("net_right_doubles_top",    "Net Top at Right Doubles Sideline (右侧双打线处球网顶端)", ( DOUBLES_HALF_W,  0.0,            NET_DOUBLES_H)),
+    ("near_left_singles_base",   "Near-Left Singles Baseline Corner (近端左侧单打底线角)",   (-SINGLES_HALF_W,  COURT_HALF_LEN, 0.0)),
+    ("near_right_singles_base",  "Near-Right Singles Baseline Corner (近端右侧单打底线角)",  ( SINGLES_HALF_W,  COURT_HALF_LEN, 0.0)),
 ]
 
 
@@ -143,6 +145,7 @@ class CameraCalibration:
 
 @dataclass
 class ShotAnalysis3D:
+    direction: str          # "Near -> Far" or "Far -> Near"
     launch_speed_kmh: float
     launch_speed_ms: float
     avg_speed_kmh: float
@@ -160,11 +163,11 @@ class ShotAnalysis3D:
     flight_time_s: float
     reproj_error_px: float
     drag_k: float
-    theta: List[float]  # [x0, y0, z0, vx0, vy0, vz0]
+    theta: List[float]      # [x0, y0, z0, vx0, vy0, vz0]
 
 
 # ---------------------------------------------------------------------------
-# Camera Calibration via PnP + Automatic Focal Length Search
+# Camera Calibration via PnP + Smartphone Focal-Length Search
 # ---------------------------------------------------------------------------
 def calibrate_camera_pnp(
     obj_pts: np.ndarray,
@@ -174,7 +177,8 @@ def calibrate_camera_pnp(
     focal_px: Optional[float] = None,
 ) -> CameraCalibration:
     """
-    Estimate camera pose (and optionally focal length) from >= 6 3D-2D correspondences.
+    Estimate camera pose (and optionally focal length) from >= 6 3D-2D correspondences,
+    enforcing that the camera sits above ground on the near-baseline (+Y) side.
     """
     if cv2 is None:
         raise RuntimeError("OpenCV (cv2) is required for PnP calibration.")
@@ -194,33 +198,40 @@ def calibrate_camera_pnp(
             return None
         proj, _ = cv2.projectPoints(obj_pts, rvec, tvec, K, dist)
         err = float(np.mean(np.linalg.norm(proj.reshape(-1, 2) - img_pts, axis=1)))
-        # Ensure camera is above ground (Z > 0.3m)
+
+        # Baseline-view sanity check: camera must be above ground (Z > 0.2m)
+        # and on the near-court (+Y) side looking into the court.
         R_mat, _ = cv2.Rodrigues(rvec)
         cam_c = (-R_mat.T @ tvec).reshape(3)
-        if cam_c[2] < 0.2:
+        if cam_c[2] < 0.2 or cam_c[1] <= 0.0:
             return None
-        return CameraCalibration(K=K, dist=dist, rvec=rvec, tvec=tvec, reproj_error_px=err, width=width, height=height)
+
+        return CameraCalibration(
+            K=K, dist=dist, rvec=rvec, tvec=tvec,
+            reproj_error_px=err, width=width, height=height,
+        )
 
     if focal_px is not None:
         cal = try_focal(focal_px)
         if cal is None:
-            raise RuntimeError("solvePnP failed with the provided focal length.")
+            raise RuntimeError("solvePnP failed with the provided focal length (or camera not on +Y side).")
         return cal
 
-    # Coarse-to-fine 1D search over focal length (covers 0.5x ultra-wide to 2x tele)
+    # Coarse-to-fine 1D search over smartphone focal length
+    # Covers 0.5x ultrawide (~0.45*max_dim) through 1x wide (~0.8*max_dim) to 2x/3x tele (~2.2*max_dim)
     max_dim = max(width, height)
     best: Optional[CameraCalibration] = None
-    for f in np.linspace(0.45 * max_dim, 1.8 * max_dim, 55):
+    for f in np.linspace(0.42 * max_dim, 2.2 * max_dim, 72):
         cal = try_focal(float(f))
         if cal is not None and (best is None or cal.reproj_error_px < best.reproj_error_px):
             best = cal
 
     if best is None:
-        raise RuntimeError("Could not find a valid camera pose. Check your landmark clicks.")
+        raise RuntimeError("Could not find a valid baseline camera pose. Check your landmark clicks.")
 
     # Fine refinement around best focal length
     f_center = float(best.K[0, 0])
-    for f in np.linspace(max(100.0, f_center - 80.0), f_center + 80.0, 33):
+    for f in np.linspace(max(100.0, f_center - 80.0), f_center + 80.0, 41):
         cal = try_focal(float(f))
         if cal is not None and cal.reproj_error_px < best.reproj_error_px:
             best = cal
@@ -263,7 +274,7 @@ def solve_3d_trajectory(
     drag_k: float = 0.25,
 ) -> ShotAnalysis3D:
     """
-    Fit a 3D ballistic trajectory to 2D pixel clicks.
+    Fit a 3D ballistic trajectory to 2D pixel clicks from a baseline-view camera.
     observations: list of (frame_idx, u, v, is_bounce)
     """
     if len(observations) < 3:
@@ -279,11 +290,11 @@ def solve_3d_trajectory(
 
     # Iteratively Reweighted Least Squares (IRLS):
     # Weight each ray equation by 1 / depth so we minimize angular (pixel) error
-    # rather than raw 3D meter distance (which otherwise over-weights distant frames).
+    # rather than raw 3D meter distance (critical for baseline-view depth stability).
     for _ in range(4):
         A_rows = []
         y_rows = []
-        for idx_o, ((frame_idx, u, v, is_bounce), t) in enumerate(zip(obs_sorted, times)):
+        for idx_o, ((_, u, v, is_bounce), t) in enumerate(zip(obs_sorted, times)):
             _, d = calib.pixel_to_world_ray(u, v)
             M = np.eye(3) - np.outer(d, d)
             phi, psi = _drag_basis(t, drag_k)
@@ -317,6 +328,7 @@ def solve_3d_trajectory(
             weights[idx_o] = 1.0 / max(1.0, depth)
 
     x0, y0, z0, vx0, vy0, vz0 = theta
+    direction = "Near -> Far" if vy0 < 0 else "Far -> Near"
     v0_ms = float(np.linalg.norm([vx0, vy0, vz0]))
     v0_kmh = v0_ms * 3.6
     horiz_v0 = math.hypot(vx0, vy0)
@@ -368,7 +380,7 @@ def solve_3d_trajectory(
                 net_t = float(valid_ts[i - 1] + alpha * (valid_ts[i] - valid_ts[i - 1]))
                 p_net = eval_trajectory(theta, net_t, drag_k)
                 ball_h_net = float(p_net[2])
-                # Net height slightly increases from center (0.914m) to doubles sideline (1.07m)
+                # Net height increases from center (0.914m) to doubles sideline (1.07m)
                 frac = min(1.0, abs(p_net[0]) / DOUBLES_HALF_W)
                 local_net_h = NET_CENTER_H + (NET_DOUBLES_H - NET_CENTER_H) * (frac ** 2)
                 net_clearance = ball_h_net - local_net_h
@@ -386,6 +398,7 @@ def solve_3d_trajectory(
         call_doubles = "IN" if in_doubles else "OUT"
 
     return ShotAnalysis3D(
+        direction=direction,
         launch_speed_kmh=round(v0_kmh, 2),
         launch_speed_ms=round(v0_ms, 2),
         avg_speed_kmh=round(avg_speed_kmh, 2),
@@ -408,54 +421,6 @@ def solve_3d_trajectory(
 
 
 # ---------------------------------------------------------------------------
-# 2D Side-View Solver
-# ---------------------------------------------------------------------------
-def solve_2d_side(
-    px_per_meter: float,
-    ground_y_px: float,
-    observations: List[Tuple[int, float, float]],
-    fps: float,
-) -> dict:
-    """
-    Compute 2D speed and height from side-view clicks: (frame_idx, u, v).
-    Image Y increases downward, so height_m = (ground_y_px - v) / px_per_meter.
-    """
-    if len(observations) < 2:
-        raise ValueError("Need at least 2 marked frames in side mode.")
-
-    obs = sorted(observations, key=lambda x: x[0])
-    f0 = obs[0][0]
-    points = []
-    for f, u, v in obs:
-        t = (f - f0) / fps
-        x_m = (u - obs[0][1]) / px_per_meter
-        h_m = (ground_y_px - v) / px_per_meter
-        points.append({"frame": f, "t_s": round(t, 4), "x_m": round(x_m, 3), "height_m": round(h_m, 3)})
-
-    seg_speeds = []
-    for i in range(1, len(points)):
-        dt = points[i]["t_s"] - points[i - 1]["t_s"]
-        if dt > 1e-6:
-            dist = math.hypot(points[i]["x_m"] - points[i - 1]["x_m"], points[i]["height_m"] - points[i - 1]["height_m"])
-            seg_speeds.append(dist / dt * 3.6)
-
-    total_dt = points[-1]["t_s"] - points[0]["t_s"]
-    total_dist = math.hypot(points[-1]["x_m"] - points[0]["x_m"], points[-1]["height_m"] - points[0]["height_m"])
-    avg_speed_kmh = (total_dist / total_dt * 3.6) if total_dt > 1e-6 else 0.0
-
-    return {
-        "mode": "side_2d",
-        "px_per_meter": round(px_per_meter, 2),
-        "launch_speed_kmh_est": round(seg_speeds[0], 2) if seg_speeds else 0.0,
-        "max_segment_speed_kmh": round(max(seg_speeds), 2) if seg_speeds else 0.0,
-        "avg_speed_kmh": round(avg_speed_kmh, 2),
-        "start_height_m": points[0]["height_m"],
-        "max_height_m": round(max(p["height_m"] for p in points), 3),
-        "points": points,
-    }
-
-
-# ---------------------------------------------------------------------------
 # Interactive OpenCV UI Helpers
 # ---------------------------------------------------------------------------
 def _fit_display_scale(width: int, height: int, max_w: int = 1280, max_h: int = 860) -> float:
@@ -465,7 +430,7 @@ def _fit_display_scale(width: int, height: int, max_w: int = 1280, max_h: int = 
 def interactive_court_calibration(frame: np.ndarray, focal_px: Optional[float] = None) -> CameraCalibration:
     h, w = frame.shape[:2]
     scale = _fit_display_scale(w, h)
-    win = "Step 1: Court Calibration (Click landmark | s: Skip | u: Undo | Enter: Done | Esc: Quit)"
+    win = "Step 1: Baseline Court Calibration (Click | s: Skip | u: Undo | Enter: Solve | Esc: Quit)"
 
     clicked: Dict[int, Tuple[float, float]] = {}
     idx = 0
@@ -479,26 +444,28 @@ def interactive_court_calibration(frame: np.ndarray, focal_px: Optional[float] =
     cv2.namedWindow(win)
     cv2.setMouseCallback(win, on_mouse)
 
+    print("\n--- Court Calibration Landmarks (点选至少 6 个可见的球场标志点，遮挡或出画的可按 [s] 跳过) ---")
+    for i, (code, desc, pt3d) in enumerate(COURT_LANDMARKS, 1):
+        print(f"  {i:2d}. {desc}  -> {pt3d}")
+
     while True:
         vis = cv2.resize(frame, (int(w * scale), int(h * scale)))
-        # Draw already clicked landmarks
         for k, (ux, vy) in clicked.items():
             px, py = int(ux * scale), int(vy * scale)
             cv2.circle(vis, (px, py), 5, (0, 255, 0), -1)
             cv2.putText(vis, str(k + 1), (px + 6, py - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
-        # Prompt bar
         cv2.rectangle(vis, (0, 0), (vis.shape[1], 68), (20, 20, 20), -1)
         if idx < len(COURT_LANDMARKS):
-            _, desc, pt3d = COURT_LANDMARKS[idx]
-            msg1 = f"[{idx + 1}/{len(COURT_LANDMARKS)}] Click: {COURT_LANDMARKS[idx][0]}  3D={pt3d}"
+            code, _, pt3d = COURT_LANDMARKS[idx]
+            msg1 = f"[{idx + 1}/{len(COURT_LANDMARKS)}] Click: {code}  3D={pt3d}"
             msg2 = f"Selected: {len(clicked)} (need >= 6) | [s]=Skip  [u]=Undo  [Enter]=Solve"
         else:
             msg1 = f"All landmarks visited! Selected: {len(clicked)}"
             msg2 = "Press [Enter] to solve calibration, [u] to undo, or [Esc] to quit."
 
-        cv2.putText(vis, msg1, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 255), 2)
-        cv2.putText(vis, msg2, (10, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (220, 220, 220), 1)
+        cv2.putText(vis, msg1, (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (0, 255, 255), 2)
+        cv2.putText(vis, msg2, (10, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (220, 220, 220), 1)
 
         cv2.imshow(win, vis)
         key = cv2.waitKey(20) & 0xFF
@@ -519,51 +486,9 @@ def interactive_court_calibration(frame: np.ndarray, focal_px: Optional[float] =
     obj_pts = np.array([COURT_LANDMARKS[k][2] for k in sorted(clicked.keys())], dtype=np.float64)
     img_pts = np.array([clicked[k] for k in sorted(clicked.keys())], dtype=np.float64)
     calib = calibrate_camera_pnp(obj_pts, img_pts, w, h, focal_px=focal_px)
-    print(f"[Calibration OK] Focal={calib.K[0,0]:.1f}px | Reproj Error={calib.reproj_error_px:.2f}px | CamPos={calib.camera_center_world().round(2)}")
+    cam_pos = calib.camera_center_world().round(2)
+    print(f"[Calibration OK] Focal={calib.K[0,0]:.1f}px | Reproj Error={calib.reproj_error_px:.2f}px | PhonePos(X,Y,Z)={cam_pos} m")
     return calib
-
-
-def interactive_side_calibration(frame: np.ndarray, ref_meters: float) -> Tuple[float, float]:
-    """Click 2 points defining ref_meters, and a 3rd point on the ground level."""
-    h, w = frame.shape[:2]
-    scale = _fit_display_scale(w, h)
-    win = "Step 1: Side-View Calibration"
-    pts: List[Tuple[float, float]] = []
-
-    def on_mouse(event, x, y, flags, param):
-        if event == cv2.EVENT_LBUTTONDOWN and len(pts) < 3:
-            pts.append((x / scale, y / scale))
-
-    cv2.namedWindow(win)
-    cv2.setMouseCallback(win, on_mouse)
-
-    prompts = [
-        f"Click Reference Point 1 (e.g., bottom of net post, ref={ref_meters}m)",
-        f"Click Reference Point 2 (e.g., top of net post, ref={ref_meters}m)",
-        "Click Ground Level Reference Point (Z = 0m)",
-    ]
-
-    while len(pts) < 3:
-        vis = cv2.resize(frame, (int(w * scale), int(h * scale)))
-        for i, (ux, vy) in enumerate(pts):
-            cv2.circle(vis, (int(ux * scale), int(vy * scale)), 6, (0, 255, 0), -1)
-        if len(pts) >= 2:
-            p1 = (int(pts[0][0] * scale), int(pts[0][1] * scale))
-            p2 = (int(pts[1][0] * scale), int(pts[1][1] * scale))
-            cv2.line(vis, p1, p2, (0, 255, 255), 2)
-        cv2.rectangle(vis, (0, 0), (vis.shape[1], 45), (20, 20, 20), -1)
-        cv2.putText(vis, prompts[len(pts)], (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-        cv2.imshow(win, vis)
-        if (cv2.waitKey(20) & 0xFF) == 27:
-            cv2.destroyWindow(win)
-            sys.exit(0)
-
-    cv2.destroyWindow(win)
-    dist_px = math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1])
-    px_per_meter = dist_px / ref_meters
-    ground_y_px = pts[2][1]
-    print(f"[Side Calibration OK] Scale={px_per_meter:.2f} px/m | Ground Y={ground_y_px:.1f} px")
-    return px_per_meter, ground_y_px
 
 
 def draw_court_wireframe(img: np.ndarray, calib: CameraCalibration) -> np.ndarray:
@@ -596,41 +521,34 @@ def run_interactive_video_session(args: argparse.Namespace) -> None:
         print(f"Error: Cannot open video {args.video}")
         sys.exit(1)
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    meta_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    fps = args.fps if args.fps is not None else meta_fps
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    print(f"Loaded video: {args.video} | {total_frames} frames @ {fps:.2f} fps")
+    print(f"Loaded video: {args.video} | {total_frames} frames @ {fps:.2f} fps (meta={meta_fps:.2f} fps)")
 
-    # Grab calibration frame
     cap.set(cv2.CAP_PROP_POS_FRAMES, min(args.calib_frame, max(0, total_frames - 1)))
     ok, calib_frame = cap.read()
     if not ok:
         print("Error: Could not read calibration frame.")
         sys.exit(1)
 
-    calib_3d: Optional[CameraCalibration] = None
-    side_scale = 0.0
-    side_ground_y = 0.0
-
-    if args.mode == "court":
-        if args.calib and os.path.exists(args.calib):
-            with open(args.calib, "r", encoding="utf-8") as f:
-                calib_3d = CameraCalibration.from_dict(json.load(f))
-            print(f"Loaded calibration from {args.calib} (reproj error: {calib_3d.reproj_error_px:.2f}px)")
-        else:
-            calib_3d = interactive_court_calibration(calib_frame, focal_px=args.focal_px)
-            save_path = args.calib or "calibration.json"
-            with open(save_path, "w", encoding="utf-8") as f:
-                json.dump(calib_3d.to_dict(), f, indent=2)
-            print(f"Saved calibration to {save_path}")
+    if args.calib and os.path.exists(args.calib):
+        with open(args.calib, "r", encoding="utf-8") as f:
+            calib_3d = CameraCalibration.from_dict(json.load(f))
+        print(f"Loaded calibration from {args.calib} (reproj error: {calib_3d.reproj_error_px:.2f}px)")
     else:
-        side_scale, side_ground_y = interactive_side_calibration(calib_frame, args.ref_meters)
+        calib_3d = interactive_court_calibration(calib_frame, focal_px=args.focal_px)
+        save_path = args.calib or "calibration.json"
+        with open(save_path, "w", encoding="utf-8") as f:
+            json.dump(calib_3d.to_dict(), f, indent=2)
+        print(f"Saved calibration to {save_path}")
 
     # Frame scrubbing & ball marking loop
     cur_idx = 0
     marks: Dict[int, Tuple[float, float, bool]] = {}  # frame_idx -> (u, v, is_bounce)
     h, w = calib_frame.shape[:2]
     scale = _fit_display_scale(w, h)
-    win = "Step 2: Mark Ball (Click: mark | a/d: -1/+1 | q/w: -5/+5 | b: toggle bounce | c: compute | n: clear | Esc: quit)"
+    win = "Step 2: Mark Ball (Click: mark | a/d: -1/+1 | q/w: -5/+5 | b: Bounce | c: Compute | n: Clear | Esc: Quit)"
 
     def on_mouse(event, x, y, flags, param):
         if event == cv2.EVENT_LBUTTONDOWN:
@@ -640,7 +558,6 @@ def run_interactive_video_session(args: argparse.Namespace) -> None:
     cv2.namedWindow(win)
     cv2.setMouseCallback(win, on_mouse)
 
-    last_result_img = None
     shot_count = 0
 
     while True:
@@ -649,10 +566,9 @@ def run_interactive_video_session(args: argparse.Namespace) -> None:
         if not ok:
             break
 
-        display_base = draw_court_wireframe(frame, calib_3d) if (args.mode == "court" and calib_3d is not None) else frame
+        display_base = draw_court_wireframe(frame, calib_3d)
         vis = cv2.resize(display_base, (int(w * scale), int(h * scale)))
 
-        # Draw all marked points
         for f_i, (ux, vy, is_b) in sorted(marks.items()):
             px, py = int(ux * scale), int(vy * scale)
             color = (0, 0, 255) if is_b else ((0, 255, 255) if f_i == cur_idx else (0, 255, 0))
@@ -660,12 +576,11 @@ def run_interactive_video_session(args: argparse.Namespace) -> None:
             label = f"F{f_i}" + (" [BOUNCE]" if is_b else "")
             cv2.putText(vis, label, (px + 8, py - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1)
 
-        # HUD
         cv2.rectangle(vis, (0, 0), (vis.shape[1], 52), (20, 20, 20), -1)
-        hud1 = f"Frame {cur_idx}/{total_frames - 1} ({cur_idx / fps:.3f}s) | Marks: {len(marks)} | Mode: {args.mode}"
+        hud1 = f"Frame {cur_idx}/{total_frames - 1} ({cur_idx / fps:.3f}s) | Marks: {len(marks)} | FPS: {fps:.1f}"
         hud2 = "[a/d]: -/+1f  [q/w]: -/+5f  [Click]: Mark ball  [b]: Bounce  [r]: Remove  [c]: Compute  [n]: Clear"
-        cv2.putText(vis, hud1, (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 2)
-        cv2.putText(vis, hud2, (10, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (220, 220, 220), 1)
+        cv2.putText(vis, hud1, (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (0, 255, 255), 2)
+        cv2.putText(vis, hud2, (10, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (220, 220, 220), 1)
 
         cv2.imshow(win, vis)
         key = cv2.waitKey(25) & 0xFF
@@ -691,52 +606,50 @@ def run_interactive_video_session(args: argparse.Namespace) -> None:
         elif key == ord("c"):
             try:
                 shot_count += 1
-                if args.mode == "court" and calib_3d is not None:
-                    obs = [(f_i, u, v, is_b) for f_i, (u, v, is_b) in marks.items()]
-                    res = solve_3d_trajectory(calib_3d, obs, fps=fps, drag_k=args.drag)
-                    print("\n" + "=" * 56)
-                    print(f"Shot #{shot_count} 3D Analysis Result (球速与高度分析结果)")
-                    print("=" * 56)
-                    print(f"  出球初速度 (Launch Speed) : {res.launch_speed_kmh} km/h ({res.launch_speed_ms} m/s)")
-                    print(f"  平均球速   (Avg Speed)    : {res.avg_speed_kmh} km/h")
-                    print(f"  出球仰角   (Launch Angle) : {res.launch_angle_deg}°")
-                    print(f"  击球点高度 (Impact Height): {res.impact_height_m} m  (pos={res.impact_pos})")
-                    print(f"  最高点高度 (Apex Height)  : {res.apex_height_m} m  (at t={res.apex_time_s}s)")
-                    if res.ball_height_at_net_m is not None:
-                        print(f"  过网绝对高度 (Height@Net) : {res.ball_height_at_net_m} m")
-                        print(f"  过网净高   (Net Clearance): {res.net_clearance_m:+.3f} m")
-                    if res.landing_pos is not None:
-                        print(f"  落点坐标   (Landing XYZ)  : {res.landing_pos} | Singles: {res.landing_call_singles} / Doubles: {res.landing_call_doubles}")
-                    print(f"  轨迹重投影误差 (Reproj)   : {res.reproj_error_px} px")
-                    print("=" * 56)
+                obs = [(f_i, u, v, is_b) for f_i, (u, v, is_b) in marks.items()]
+                res = solve_3d_trajectory(calib_3d, obs, fps=fps, drag_k=args.drag)
+                print("\n" + "=" * 58)
+                print(f"Shot #{shot_count} 3D Analysis Result (球速与高度分析结果)")
+                print("=" * 58)
+                print(f"  击球方向   (Direction)    : {res.direction}")
+                print(f"  出球初速度 (Launch Speed) : {res.launch_speed_kmh} km/h ({res.launch_speed_ms} m/s)")
+                print(f"  平均球速   (Avg Speed)    : {res.avg_speed_kmh} km/h")
+                print(f"  出球仰角   (Launch Angle) : {res.launch_angle_deg}°")
+                print(f"  击球点高度 (Impact Height): {res.impact_height_m} m  (pos={res.impact_pos})")
+                print(f"  最高点高度 (Apex Height)  : {res.apex_height_m} m  (at t={res.apex_time_s}s)")
+                if res.ball_height_at_net_m is not None:
+                    print(f"  过网绝对高度 (Height@Net) : {res.ball_height_at_net_m} m")
+                    print(f"  过网净高   (Net Clearance): {res.net_clearance_m:+.3f} m")
+                if res.landing_pos is not None:
+                    print(f"  落点坐标   (Landing XYZ)  : {res.landing_pos} | Singles: {res.landing_call_singles} / Doubles: {res.landing_call_doubles}")
+                print(f"  轨迹重投影误差 (Reproj)   : {res.reproj_error_px} px")
+                print("=" * 58)
 
-                    # Save JSON & overlay image
-                    out_json = f"shot_{shot_count}_result.json"
-                    with open(out_json, "w", encoding="utf-8") as f:
-                        json.dump(asdict(res), f, indent=2, ensure_ascii=False)
+                out_json = f"shot_{shot_count}_result.json"
+                with open(out_json, "w", encoding="utf-8") as f:
+                    json.dump(asdict(res), f, indent=2, ensure_ascii=False)
 
-                    # Render fitted trajectory onto current frame
-                    overlay = display_base.copy()
-                    theta = np.array(res.theta, dtype=np.float64)
-                    ts = np.linspace(0.0, res.flight_time_s, 80)
-                    traj_3d = np.array([eval_trajectory(theta, float(t), args.drag) for t in ts])
-                    traj_2d = calib_3d.project_points(traj_3d).astype(int)
-                    for i in range(1, len(traj_2d)):
-                        cv2.line(overlay, tuple(traj_2d[i - 1]), tuple(traj_2d[i]), (0, 255, 255), 3)
-                    out_img = f"shot_{shot_count}_overlay.png"
-                    cv2.imwrite(out_img, overlay)
-                    print(f"Saved {out_json} and {out_img}")
-                else:
-                    obs2d = [(f_i, u, v) for f_i, (u, v, _) in marks.items()]
-                    res2d = solve_2d_side(side_scale, side_ground_y, obs2d, fps=fps)
-                    print("\n" + "=" * 56)
-                    print(f"Shot #{shot_count} 2D Side-View Result")
-                    print(json.dumps(res2d, indent=2, ensure_ascii=False))
-                    print("=" * 56)
-                    out_json = f"shot_{shot_count}_side_result.json"
-                    with open(out_json, "w", encoding="utf-8") as f:
-                        json.dump(res2d, f, indent=2, ensure_ascii=False)
-                    print(f"Saved {out_json}")
+                overlay = display_base.copy()
+                theta = np.array(res.theta, dtype=np.float64)
+                ts = np.linspace(0.0, res.flight_time_s, 80)
+                traj_3d = np.array([eval_trajectory(theta, float(t), args.drag) for t in ts])
+                traj_2d = calib_3d.project_points(traj_3d).astype(int)
+                for i in range(1, len(traj_2d)):
+                    cv2.line(overlay, tuple(traj_2d[i - 1]), tuple(traj_2d[i]), (0, 255, 255), 3)
+
+                if res.landing_pos is not None:
+                    land_2d = calib_3d.project_points(np.array([res.landing_pos], dtype=np.float64)).astype(int)[0]
+                    cv2.circle(overlay, tuple(land_2d), 8, (0, 0, 255), -1)
+                    cv2.putText(
+                        overlay,
+                        f"{res.landing_call_singles} ({res.launch_speed_kmh}km/h)",
+                        (int(land_2d[0]) + 10, int(land_2d[1]) - 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 255), 2,
+                    )
+
+                out_img = f"shot_{shot_count}_overlay.png"
+                cv2.imwrite(out_img, overlay)
+                print(f"Saved {out_json} and {out_img}")
             except Exception as e:
                 print(f"[Compute Error] {e}")
 
@@ -748,26 +661,20 @@ def run_interactive_video_session(args: argparse.Namespace) -> None:
 # Built-in Synthetic Verification Test (--self-test)
 # ---------------------------------------------------------------------------
 def run_self_test() -> None:
-    print("Running synthetic ground-truth verification...")
-    # 1. Test 2D side-view solver
-    obs_2d = [(0, 100.0, 400.0), (3, 250.0, 350.0), (6, 400.0, 330.0)]  # 120fps, 100 px/m
-    res_2d = solve_2d_side(px_per_meter=100.0, ground_y_px=500.0, observations=obs_2d, fps=120.0)
-    assert abs(res_2d["start_height_m"] - 1.0) < 1e-6
-    assert abs(res_2d["max_height_m"] - 1.7) < 1e-6
-    print(f"[PASS] 2D Side-View Test -> avg_speed={res_2d['avg_speed_kmh']} km/h, max_h={res_2d['max_height_m']} m")
+    print("Running synthetic smartphone baseline-view verification...")
 
-    # 2. Test 3D PnP + Physics Trajectory Solver
-    # Camera behind near baseline at (0, 18.0, 4.0), looking at (0, 0, 0.5)
-    cam_pos = np.array([0.0, 18.0, 4.0])
-    target = np.array([0.0, 0.0, 0.5])
-    z_axis = (target - cam_pos)
+    # Simulate a smartphone behind the near baseline at (0.3, 16.5, 1.8), looking into the court
+    cam_pos = np.array([0.3, 16.5, 1.8])
+    target = np.array([0.0, 0.0, 0.8])
+    z_axis = target - cam_pos
     z_axis /= np.linalg.norm(z_axis)
     x_axis = np.cross(z_axis, np.array([0.0, 0.0, 1.0]))
     x_axis /= np.linalg.norm(x_axis)
     y_axis = np.cross(z_axis, x_axis)
     R_gt = np.vstack([x_axis, y_axis, z_axis])  # world-to-cam
     tvec_gt = (-R_gt @ cam_pos).reshape(3, 1)
-    K_gt = np.array([[1200.0, 0.0, 960.0], [0.0, 1200.0, 540.0], [0.0, 0.0, 1.0]])
+    # Typical 1x smartphone video (1920x1080, f ~= 1500px)
+    K_gt = np.array([[1500.0, 0.0, 960.0], [0.0, 1500.0, 540.0], [0.0, 0.0, 1.0]])
 
     def project_gt(pts_world: np.ndarray) -> np.ndarray:
         pts_cam = (R_gt @ pts_world.T + tvec_gt).T
@@ -777,11 +684,11 @@ def run_self_test() -> None:
     rng = np.random.default_rng(42)
 
     if cv2 is not None:
-        # Test full OpenCV PnP calibration with automatic focal length search
-        lm_3d = np.array([lm[2] for lm in COURT_LANDMARKS], dtype=np.float64)
+        # Use 10 visible landmarks (simulating near baseline corners cropped out by phone 1x lens)
+        lm_3d = np.array([lm[2] for lm in COURT_LANDMARKS[:11]], dtype=np.float64)
         lm_2d = project_gt(lm_3d) + rng.normal(0.0, 0.5, size=(len(lm_3d), 2))
         calib = calibrate_camera_pnp(lm_3d, lm_2d, width=1920, height=1080)
-        print(f"[PASS] 3D PnP Auto-Focal Calibration -> Est f={calib.K[0,0]:.1f}px (GT 1200px), reproj={calib.reproj_error_px:.2f}px")
+        print(f"[PASS] Smartphone PnP Auto-Focal Calibration -> Est f={calib.K[0,0]:.1f}px (GT 1500px), reproj={calib.reproj_error_px:.2f}px")
     else:
         class _MockCalib(CameraCalibration):
             def R(self) -> np.ndarray:
@@ -792,45 +699,67 @@ def run_self_test() -> None:
 
         calib = _MockCalib(K=K_gt, dist=np.zeros((4, 1)), rvec=np.zeros((3, 1)), tvec=tvec_gt, reproj_error_px=0.0, width=1920, height=1080)
 
-    # Ground-truth forehand from near baseline (2.0, 11.5, 0.95) landing inside far court
     drag_k = 0.25
-    gt_theta = np.array([2.0, 11.5, 0.95, -5.0, -28.0, 4.2], dtype=np.float64)
-    gt_speed_kmh = float(np.linalg.norm(gt_theta[3:]) * 3.6)
+    fps = 60.0
 
-    # Find true landing time (Z == BALL_RADIUS)
+    # Test 1: Near -> Far forehand
+    gt_theta_nf = np.array([2.0, 11.5, 0.95, -5.0, -28.0, 4.2], dtype=np.float64)
+    gt_speed_nf = float(np.linalg.norm(gt_theta_nf[3:]) * 3.6)
     ts_dense = np.linspace(0.0, 2.0, 4000)
-    zs_dense = [eval_trajectory(gt_theta, float(t), drag_k)[2] for t in ts_dense]
-    t_bounce = next(float(t) for t, z in zip(ts_dense, zs_dense) if t > 0.1 and z <= BALL_RADIUS)
-
-    fps = 120.0
-    bounce_frame = int(round(t_bounce * fps))
-    sample_frames = [0, 15, 30, 45, 60, 75, bounce_frame]
-    obs_3d = []
-    for f_idx in sample_frames:
-        pt3 = eval_trajectory(gt_theta, f_idx / fps, drag_k)
+    t_bounce_nf = next(
+        float(t) for t in ts_dense
+        if t > 0.1 and eval_trajectory(gt_theta_nf, float(t), drag_k)[2] <= BALL_RADIUS
+    )
+    bounce_f_nf = int(round(t_bounce_nf * fps))
+    frames_nf = sorted(set([0, 8, 16, 24, 32, bounce_f_nf]))
+    obs_nf = []
+    for f_idx in frames_nf:
+        pt3 = eval_trajectory(gt_theta_nf, f_idx / fps, drag_k)
         uv = project_gt(pt3.reshape(1, 3))[0] + rng.normal(0.0, 0.5, size=2)
-        obs_3d.append((f_idx, float(uv[0]), float(uv[1]), f_idx == bounce_frame))
+        obs_nf.append((f_idx, float(uv[0]), float(uv[1]), f_idx == bounce_f_nf))
 
-    res_3d = solve_3d_trajectory(calib, obs_3d, fps=fps, drag_k=drag_k)
-    speed_err = abs(res_3d.launch_speed_kmh - gt_speed_kmh)
-    height_err = abs(res_3d.impact_height_m - 0.95)
-    print(f"[PASS] 3D Physics Solver Test -> GT speed={gt_speed_kmh:.2f} km/h, Pred={res_3d.launch_speed_kmh} km/h (err={speed_err:.2f} km/h)")
-    print(f"       GT impact_h=0.950 m, Pred={res_3d.impact_height_m} m (err={height_err:.3f} m)")
-    print(f"       Net height={res_3d.ball_height_at_net_m} m (clearance={res_3d.net_clearance_m:+.3f} m), Landing={res_3d.landing_pos} ({res_3d.landing_call_singles})")
-    assert speed_err < 2.5, f"Speed error too large: {speed_err}"
-    assert height_err < 0.08, f"Height error too large: {height_err}"
-    print("All self-tests passed!")
+    res_nf = solve_3d_trajectory(calib, obs_nf, fps=fps, drag_k=drag_k)
+    err_v_nf = abs(res_nf.launch_speed_kmh - gt_speed_nf)
+    err_h_nf = abs(res_nf.impact_height_m - 0.95)
+    print(f"[PASS] Near->Far Forehand -> GT={gt_speed_nf:.2f} km/h, Pred={res_nf.launch_speed_kmh} km/h (err={err_v_nf:.2f}), impact_h={res_nf.impact_height_m}m")
+    assert err_v_nf < 2.5, f"Near->Far speed error too large: {err_v_nf}"
+    assert err_h_nf < 0.08, f"Near->Far height error too large: {err_h_nf}"
+
+    # Test 2: Far -> Near groundstroke
+    gt_theta_fn = np.array([-1.5, -11.2, 1.05, 4.0, 26.5, 4.5], dtype=np.float64)
+    gt_speed_fn = float(np.linalg.norm(gt_theta_fn[3:]) * 3.6)
+    t_bounce_fn = next(
+        float(t) for t in ts_dense
+        if t > 0.1 and eval_trajectory(gt_theta_fn, float(t), drag_k)[2] <= BALL_RADIUS
+    )
+    bounce_f_fn = int(round(t_bounce_fn * fps))
+    frames_fn = sorted(set([0, 8, 16, 24, 32, bounce_f_fn]))
+    obs_fn = []
+    for f_idx in frames_fn:
+        pt3 = eval_trajectory(gt_theta_fn, f_idx / fps, drag_k)
+        uv = project_gt(pt3.reshape(1, 3))[0] + rng.normal(0.0, 0.5, size=2)
+        obs_fn.append((f_idx, float(uv[0]), float(uv[1]), f_idx == bounce_f_fn))
+
+    res_fn = solve_3d_trajectory(calib, obs_fn, fps=fps, drag_k=drag_k)
+    err_v_fn = abs(res_fn.launch_speed_kmh - gt_speed_fn)
+    err_h_fn = abs(res_fn.impact_height_m - 1.05)
+    print(f"[PASS] Far->Near Return   -> GT={gt_speed_fn:.2f} km/h, Pred={res_fn.launch_speed_kmh} km/h (err={err_v_fn:.2f}), impact_h={res_fn.impact_height_m}m")
+    assert err_v_fn < 2.5, f"Far->Near speed error too large: {err_v_fn}"
+    assert err_h_fn < 0.08, f"Far->Near height error too large: {err_h_fn}"
+
+    print("All smartphone baseline-view self-tests passed!")
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Analyze tennis ball speed and height from fixed-camera video.")
-    p.add_argument("--video", type=str, help="Path to input video file (.mp4 / .mov)")
-    p.add_argument("--mode", choices=["court", "side"], default="court", help="Analysis mode: 'court' (3D PnP) or 'side' (2D)")
+    p = argparse.ArgumentParser(
+        description="Analyze tennis ball speed & height from a single smartphone video behind the baseline."
+    )
+    p.add_argument("--video", type=str, help="Path to smartphone video file (.mp4 / .mov)")
     p.add_argument("--calib", type=str, default=None, help="Path to load/save 3D camera calibration JSON")
     p.add_argument("--calib-frame", type=int, default=0, help="Frame index to use for calibration")
+    p.add_argument("--fps", type=float, default=None, help="Override video FPS (e.g. 120 or 240 for slo-mo)")
     p.add_argument("--focal-px", type=float, default=None, help="Optional known focal length in pixels")
     p.add_argument("--drag", type=float, default=0.25, help="Linear aerodynamic drag coeff k (1/s), 0 for pure parabola")
-    p.add_argument("--ref-meters", type=float, default=0.914, help="Reference length in meters for 'side' mode (default: net center 0.914m)")
     p.add_argument("--self-test", action="store_true", help="Run built-in synthetic accuracy test")
     return p.parse_args()
 
